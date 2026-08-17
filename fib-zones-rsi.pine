@@ -1,0 +1,182 @@
+//@version=6
+indicator("Fib Zones + RSI Signals", overlay = true, max_lines_count = 10, max_labels_count = 10, max_boxes_count = 10)
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Исправления Pine v6:
+//  • глобальные var (линии/боксы/метки) больше не меняются внутри функций
+//  • plotshape вызывается только на верхнем уровне, не внутри if
+//
+// Логика:
+//  1. Ищется последнее сильное движение между закреплёнными пивотами
+//  2. Фибо: начало движения = 1, конец движения = 0
+//  3. Зона покупки  0.812 … 0.786   (после закрепления Max и Min)
+//  4. Зона продажи −1.618 … −2.618  (после закрепления Max и Min)
+//  5. Цена в зоне покупки  и RSI < уровня → BUY
+//  6. Цена в зоне продажи и RSI > уровня → SELL
+//  Старые зоны забываются при появлении нового сильного движения.
+// ═══════════════════════════════════════════════════════════════════════════
+
+// ─────────────── Параметры ───────────────
+left        = input.int(3,    "Левое плечо пивота",           minval = 1, group = "Движение")
+right       = input.int(3,    "Правое плечо пивота",          minval = 1, group = "Движение")
+strengthPct = input.float(3.0, "Минимальная сила движения, %", minval = 0.1, step = 0.1, group = "Движение")
+
+buyFibA  = input.float(0.812,  "Фибо покупки (верх)",  step = 0.001, group = "Фибоначчи")
+buyFibB  = input.float(0.786,  "Фибо покупки (низ)",   step = 0.001, group = "Фибоначчи")
+sellFibA = input.float(-1.618, "Фибо продажи (верх)",  step = 0.001, group = "Фибоначчи")
+sellFibB = input.float(-2.618, "Фибо продажи (низ)",   step = 0.001, group = "Фибоначчи")
+
+rsiLen  = input.int(14,  "Период RSI",           minval = 1,        group = "RSI")
+rsiBuy  = input.float(35, "RSI уровень покупки", minval = 1, maxval = 99, group = "RSI")
+rsiSell = input.float(70, "RSI уровень продажи", minval = 1, maxval = 99, group = "RSI")
+
+showStartEnd = input.bool(true,  "Метки максимума и минимума", group = "Отображение")
+showZones    = input.bool(true,  "Зоны Фибоначчи",             group = "Отображение")
+showImpulse  = input.bool(true,  "Линия движения",             group = "Отображение")
+showSignals  = input.bool(true,  "Сигналы BUY / SELL",         group = "Отображение")
+oncePerEntry = input.bool(true,  "Сигнал один раз на вход в зону", group = "Отображение")
+waitClose    = input.bool(true,  "Сигналы только на закрытии бара", group = "Отображение")
+
+// ─────────────── RSI ───────────────
+rsi = ta.rsi(close, rsiLen)
+
+// ─────────────── Пивоты (закрепляются через `right` баров) ───────────────
+ph = ta.pivothigh(left, right)
+pl = ta.pivotlow(left, right)
+
+// ─────────────── Последнее сильное движение ───────────────
+var float startPrice = na
+var float endPrice   = na
+var int   startBar   = na
+var int   endBar     = na
+var int   confirmBar = na
+var int   direction  = 0          // 1 = бычье (Min→Max), -1 = медвежье (Max→Min)
+
+// Последние закреплённые пивоты (хранятся независимо)
+var float lastHighPrice = na
+var int   lastHighBar   = na
+var float lastLowPrice  = na
+var int   lastLowBar    = na
+
+// Запомненные границы зон (живут до следующего сильного движения)
+var float zBuyLow   = na
+var float zBuyHigh  = na
+var float zSellLow  = na
+var float zSellHigh = na
+var bool  zonesOn   = false
+
+// Визуальные объекты последнего движения
+var line  lnImpulse = na
+var box   bxBuy     = na
+var box   bxSell    = na
+var label lblStart  = na
+var label lblEnd    = na
+
+// Цена по числу Фибоначчи: start = 1, end = 0
+//   price(f) = end + (start − end) * f
+fibPrice(float f) =>
+    endPrice + (startPrice - endPrice) * f
+
+bool newMovement = false
+
+// Закреплённый минимум
+if not na(pl)
+    float lowPrice = pl
+    int   lowBar   = bar_index - right
+    lastLowPrice := lowPrice
+    lastLowBar   := lowBar
+
+    bool bearishMove = not na(lastHighPrice) and not na(lastHighBar) and lastHighBar < lowBar and lastHighPrice > 0 and (lastHighPrice - lowPrice) / lastHighPrice * 100.0 >= strengthPct
+    if bearishMove
+        startPrice := lastHighPrice
+        endPrice   := lowPrice
+        startBar   := lastHighBar
+        endBar     := lowBar
+        confirmBar := bar_index
+        direction  := -1
+        newMovement := true
+
+// Закреплённый максимум
+if not na(ph)
+    float highPrice = ph
+    int   highBar   = bar_index - right
+    lastHighPrice := highPrice
+    lastHighBar   := highBar
+
+    bool bullishMove = not na(lastLowPrice) and not na(lastLowBar) and lastLowBar < highBar and lastLowPrice > 0 and (highPrice - lastLowPrice) / lastLowPrice * 100.0 >= strengthPct
+    if bullishMove
+        startPrice := lastLowPrice
+        endPrice   := highPrice
+        startBar   := lastLowBar
+        endBar     := highBar
+        confirmBar := bar_index
+        direction  := 1
+        newMovement := true
+
+// Новое сильное движение → забыть старые зоны, запомнить новые, перерисовать
+if newMovement
+    zBuyLow   := math.min(fibPrice(buyFibA),  fibPrice(buyFibB))
+    zBuyHigh  := math.max(fibPrice(buyFibA),  fibPrice(buyFibB))
+    zSellLow  := math.min(fibPrice(sellFibA), fibPrice(sellFibB))
+    zSellHigh := math.max(fibPrice(sellFibA), fibPrice(sellFibB))
+    zonesOn   := true
+
+    if not na(lnImpulse)
+        line.delete(lnImpulse)
+    lnImpulse := na
+    if not na(bxBuy)
+        box.delete(bxBuy)
+    bxBuy := na
+    if not na(bxSell)
+        box.delete(bxSell)
+    bxSell := na
+    if not na(lblStart)
+        label.delete(lblStart)
+    lblStart := na
+    if not na(lblEnd)
+        label.delete(lblEnd)
+    lblEnd := na
+
+    if showImpulse and not na(startPrice) and not na(endPrice)
+        lnImpulse := line.new(startBar, startPrice, endBar, endPrice, color = color.new(color.gray, 30), width = 1, style = line.style_dashed)
+
+    if showZones
+        bxBuy := box.new(endBar, zBuyHigh, endBar, zBuyLow, xloc = xloc.bar_index, extend = extend.right, bgcolor = color.new(color.green, 88), border_color = color.new(color.green, 55), border_width = 1)
+        bxSell := box.new(endBar, zSellHigh, endBar, zSellLow, xloc = xloc.bar_index, extend = extend.right, bgcolor = color.new(color.red, 88), border_color = color.new(color.red, 55), border_width = 1)
+
+    if showStartEnd
+        bool bull = direction == 1
+        lblStart := label.new(startBar, startPrice, text = bull ? "Min" : "Max", color = color.new(color.blue, 15), textcolor = color.white, style = bull ? label.style_label_up : label.style_label_down, size = size.tiny)
+        lblEnd   := label.new(endBar, endPrice, text = bull ? "Max" : "Min", color = color.new(color.orange, 15), textcolor = color.white, style = bull ? label.style_label_down : label.style_label_up, size = size.tiny)
+
+// ─────────────── Цена в запомненных зонах ───────────────
+bool confirmed = not na(confirmBar) and bar_index >= confirmBar
+bool inBuyZone  = zonesOn and confirmed and close >= zBuyLow  and close <= zBuyHigh
+bool inSellZone = zonesOn and confirmed and close >= zSellLow and close <= zSellHigh
+
+bool readyBar = not waitClose or barstate.isconfirmed
+bool buyRaw   = inBuyZone  and rsi < rsiBuy  and readyBar
+bool sellRaw  = inSellZone and rsi > rsiSell and readyBar
+bool buySignal  = oncePerEntry ? buyRaw  and not buyRaw[1]  : buyRaw
+bool sellSignal = oncePerEntry ? sellRaw and not sellRaw[1] : sellRaw
+
+// ─────────────── Визуализация (только глобальная область) ───────────────
+bgcolor(showZones and inBuyZone ? color.new(color.green, 92) : showZones and inSellZone ? color.new(color.red, 92) : na, title = "Фон при нахождении в зоне")
+
+plotshape(showSignals and buySignal,  title = "Покупка",  style = shape.labelup,   location = location.belowbar, color = color.green, text = "BUY",  size = size.small)
+plotshape(showSignals and sellSignal, title = "Продажа", style = shape.labeldown, location = location.abovebar, color = color.red,   text = "SELL", size = size.small)
+
+plot(rsi,       "RSI",            display = display.data_window)
+plot(zBuyLow,   "Buy zone low",   display = display.data_window)
+plot(zBuyHigh,  "Buy zone high",  display = display.data_window)
+plot(zSellLow,  "Sell zone low",  display = display.data_window)
+plot(zSellHigh, "Sell zone high", display = display.data_window)
+
+// ─────────────── Алерты ───────────────
+alertcondition(buySignal,  title = "Сигнал покупки",  message = "Фиб зона покупки + RSI")
+alertcondition(sellSignal, title = "Сигнал продажи", message = "Фиб зона продажи + RSI")
+
+if buySignal
+    alert("Fib BUY: цена в зоне 0.786–0.812, RSI < " + str.tostring(rsiBuy), alert.freq_once_per_bar)
+if sellSignal
+    alert("Fib SELL: цена в зоне −1.618…−2.618, RSI > " + str.tostring(rsiSell), alert.freq_once_per_bar)
